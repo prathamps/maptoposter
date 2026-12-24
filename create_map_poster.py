@@ -1,471 +1,597 @@
-import osmnx as ox
-import matplotlib.pyplot as plt
-from matplotlib.font_manager import FontProperties
-import matplotlib.colors as mcolors
-import numpy as np
-from geopy.geocoders import Nominatim
-from tqdm import tqdm
-import time
-import json
-import os
-from datetime import datetime
+"""Minimal map posters of any place, drawn from OpenStreetMap.
+
+    python create_map_poster.py "Venice, Italy" --theme blueprint --distance 2500
+"""
 import argparse
+import hashlib
+import json
+import math
+import queue
+import re
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from functools import lru_cache
+from pathlib import Path
 
-THEMES_DIR = "themes"
-FONTS_DIR = "fonts"
-POSTERS_DIR = "posters"
+import numpy as np
+import requests
+import shapely
+from matplotlib.collections import LineCollection
+from matplotlib.figure import Figure
+from matplotlib.font_manager import FontProperties, findfont, get_font
+from matplotlib.patches import PathPatch
+from matplotlib.path import Path as MplPath
+from matplotlib.textpath import TextPath
+from matplotlib.transforms import Affine2D
+from shapely.geometry import LineString, Polygon, box
+from shapely.ops import polygonize, unary_union
 
-def load_fonts():
-    """
-    Load Roboto fonts from the fonts directory.
-    Returns dict with font paths for different weights.
-    """
-    fonts = {
-        'bold': os.path.join(FONTS_DIR, 'Roboto-Bold.ttf'),
-        'regular': os.path.join(FONTS_DIR, 'Roboto-Regular.ttf'),
-        'light': os.path.join(FONTS_DIR, 'Roboto-Light.ttf')
-    }
-    
-    # Verify fonts exist
-    for weight, path in fonts.items():
-        if not os.path.exists(path):
-            print(f"⚠ Font not found: {path}")
-            return None
-    
-    return fonts
+ROOT = Path(__file__).resolve().parent
+THEMES_DIR = ROOT / "themes"
+FONTS_DIR = ROOT / "fonts"
+POSTERS_DIR = ROOT / "posters"
+CACHE_DIR = ROOT / "cache"
 
-FONTS = load_fonts()
+USER_AGENT = "maptoposter/1.0"
+NOMINATIM = "https://nominatim.openstreetmap.org/search"
+PHOTON = "https://photon.komoot.io/api/"       # Nominatim doesn't allow search-as-you-type; Photon does
+OVERPASS = [
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+]
 
-def generate_output_filename(city, theme_name):
+EARTH_RADIUS = 6371008.8
+DEFAULT_DISTANCE = 6000
+MIN_DISTANCE, MAX_DISTANCE = 500, 30000
+DEFAULT_THEME = "japanese_ink"
+FORMATS = ("png", "svg", "pdf")
+SIZES = {"12x16": (12, 16), "18x24": (18, 24), "a4": (8.27, 11.69), "a3": (11.69, 16.54), "a2": (16.54, 23.39)}
+
+# Road classes, least important first: (theme colour, line width in points, OSM highway values).
+ROADS = [
+    ("road_residential", 0.45, ("footway", "path", "steps", "pedestrian", "track", "service")),
+    ("road_residential", 0.55, ("residential", "living_street", "unclassified", "road")),
+    ("road_tertiary", 0.9, ("tertiary", "tertiary_link")),
+    ("road_secondary", 1.2, ("secondary", "secondary_link")),
+    ("road_primary", 1.6, ("primary", "primary_link", "trunk", "trunk_link")),
+    ("road_motorway", 2.1, ("motorway", "motorway_link")),
+]
+ROAD_CLASS = {kind: i for i, (_, _, kinds) in enumerate(ROADS) for kind in kinds}
+
+
+DOWNLOADING = threading.Lock()
+
+# Slow steps take report(text), called at least once a second with what is happening.
+# It may raise Cancelled to stop the work.
+
+
+class PosterError(Exception):
+    """A problem worth showing to the user as a plain sentence."""
+
+
+class Cancelled(PosterError):
+    """Nobody wants the result any more."""
+
+
+def silent(text):
+    pass
+
+
+# --- Places and data ---------------------------------------------------------
+
+def write_json(path, data):
+    """Save through a temporary file, so an interrupted run never leaves half a cache entry."""
+    path.parent.mkdir(exist_ok=True)
+    partial = path.with_suffix(f".{threading.get_ident()}.tmp")
+    partial.write_text(json.dumps(data), encoding="utf-8")
+    partial.replace(path)
+    return data
+
+
+def find_place(query):
+    """Geocode free text to {country, lat, lon}."""
+    key = hashlib.sha1(" ".join(query.lower().split()).encode()).hexdigest()
+    path = CACHE_DIR / f"place_{key}.json"
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        response = requests.get(
+            NOMINATIM, timeout=20,
+            params={"q": query, "format": "jsonv2", "limit": 1, "addressdetails": 1, "accept-language": "en"},
+            headers={"User-Agent": USER_AGENT})
+        response.raise_for_status()
+        results = response.json()
+    except requests.RequestException as error:
+        raise PosterError("Couldn't reach the place search. Check your connection and try again.") from error
+    if not results:
+        raise PosterError(f"Couldn't find “{query}”.")
+    hit = results[0]
+    return write_json(path, {"country": hit.get("address", {}).get("country", ""),
+                             "lat": float(hit["lat"]), "lon": float(hit["lon"])})
+
+
+@lru_cache(maxsize=256)
+def suggest_places(text, limit=6):
+    """Places matching half-typed text, cities first: [{name, detail, country, lat, lon}]."""
+    def search(**extra):
+        response = requests.get(PHOTON, params={"q": text, "limit": 20, "lang": "en", **extra},
+                                headers={"User-Agent": USER_AGENT}, timeout=10)
+        response.raise_for_status()
+        return response.json()["features"]
+    try:
+        features = search(layer=["city", "district", "locality"]) or search()    # else landmarks, streets…
+    except (requests.RequestException, ValueError, KeyError) as error:
+        raise PosterError("Search isn't answering. Check your connection and try again.") from error
+    return rank_places(features)[:limit]
+
+
+def rank_places(features):
+    size = {"city": 0, "town": 1, "borough": 2, "suburb": 2, "municipality": 2}
+    features = sorted(features, key=lambda f: size.get(f["properties"].get("osm_value"), 3))    # stable
+    places, seen = [], set()
+    for feature in features:
+        info = feature["properties"]
+        name, country = info.get("name"), info.get("country", "")
+        parts = [part for part in (info.get("city"), info.get("state"), country) if part and part != name]
+        detail = ", ".join(dict.fromkeys(parts))
+        if name and (name, detail) not in seen:
+            seen.add((name, detail))
+            lon, lat = feature["geometry"]["coordinates"]
+            places.append({"name": name, "detail": detail, "country": country, "lat": lat, "lon": lon})
+    return places
+
+
+def road_kinds(distance):
+    """Which roads to show. Alleys are a city's texture up close and noise from afar."""
+    first = 2 if distance > 20000 else 1
+    kinds = [kind for _, _, group in ROADS[first:] for kind in group]
+    if distance <= 8000:
+        kinds.append("service")
+    if distance <= 5000:
+        kinds += ["footway", "path", "steps", "pedestrian", "track"]
+    return kinds
+
+
+def region(lat, lon, half_width, half_height):
+    """South, west, north, east of a rectangle given in metres."""
+    dlat = math.degrees(half_height / EARTH_RADIUS)
+    dlon = math.degrees(half_width / EARTH_RADIUS / math.cos(math.radians(lat)))
+    return lat - dlat, lon - dlon, lat + dlat, lon + dlon
+
+
+def build_query(bounds, kinds):
+    """One Overpass query for everything on the poster."""
+    return f"""[out:json][timeout:120][bbox:{",".join(f"{edge:.5f}" for edge in bounds)}];
+(
+way[highway~"^({'|'.join(kinds)})$"][footway!~"^(sidewalk|crossing)$"][service!~"^(parking_aisle|driveway|drive-through)$"][area!=yes];
+way[natural=coastline];
+way[waterway~"^(river|canal)$"][tunnel!~"."];
+wr[natural=water];
+wr[waterway=riverbank];
+wr[leisure~"^(park|golf_course)$"];
+wr[landuse~"^(forest|cemetery|recreation_ground)$"];
+wr[natural=wood];
+);
+out geom qt;"""
+
+
+def post_query(url, query):
+    """One request to one server: (elements or None, seconds it asked us to wait)."""
+    try:
+        response = requests.post(url, data={"data": query}, timeout=(10, 150), headers={"User-Agent": USER_AGENT})
+        if response.status_code == 400:
+            raise PosterError("The map server rejected the request.")
+        if response.ok:
+            data = response.json()
+            if "error" not in data.get("remark", ""):       # partial results also arrive as 200
+                return data["elements"], 0
+    except requests.RequestException:
+        return None, 0
+    retry = response.headers.get("Retry-After", "")
+    return None, int(retry) if retry.isdigit() else 0
+
+
+def query_overpass(query, report=silent, patience=150, quiet=15):
+    """Ask the public servers until one answers or patience runs out.
+
+    One server is asked at a time. If it stays quiet, a second is asked as well and the first answer
+    wins. Busy servers are rested. Requests run on their own threads, so giving up is immediate.
     """
-    Generate unique output filename with city, theme, and datetime.
-    """
-    if not os.path.exists(POSTERS_DIR):
-        os.makedirs(POSTERS_DIR)
-    
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    city_slug = city.lower().replace(' ', '_')
-    filename = f"{city_slug}_{theme_name}_{timestamp}.png"
-    return os.path.join(POSTERS_DIR, filename)
+    deadline = time.monotonic() + patience
+    ready = dict.fromkeys(OVERPASS, 0.0)
+    rest = dict.fromkeys(OVERPASS, 5)
+    asked = {}                      # server: when we asked it
+    answers = queue.Queue()
+
+    def ask(url):
+        try:
+            answers.put((url, *post_query(url, query), None))
+        except Exception as error:
+            answers.put((url, None, 0, error))
+
+    while True:
+        now = time.monotonic()
+        if now > deadline:
+            raise PosterError("The OpenStreetMap servers are too busy right now. Try again in a few minutes.")
+        idle = [url for url in OVERPASS if url not in asked]
+        url = min(idle, key=ready.get, default=None)
+        waiting_long = len(asked) == 1 and now - max(asked.values()) > quiet
+        if url and ready[url] <= now and (not asked or waiting_long):
+            asked[url] = now
+            threading.Thread(target=ask, args=(url,), daemon=True).start()
+        if asked:
+            report("Downloading the map")
+        else:
+            report(f"Map servers are busy. Trying again in {math.ceil(ready[url] - now)} s")
+        try:
+            url, elements, pause, error = answers.get(timeout=0.5)
+        except queue.Empty:
+            continue
+        if error:
+            raise error
+        if elements is not None:
+            return elements
+        del asked[url]
+        ready[url] = time.monotonic() + max(rest[url], pause)
+        rest[url] *= 2
+
+
+def find_cached_map(bounds, kinds):
+    """A saved map that covers these bounds with at least this much detail."""
+    for path in CACHE_DIR.glob("map_*.json"):
+        *edges, detail = path.stem.split("_")[1:]
+        south, west, north, east = map(float, edges)
+        if (south <= bounds[0] and west <= bounds[1] and north >= bounds[2] and east >= bounds[3]
+                and int(detail) >= len(kinds)):         # each level of detail contains the one before
+            return path
+    return None
+
+
+def fetch_map(lat, lon, half_width, half_height, report=silent):
+    """Path to saved OSM data covering the area, downloading it if needed."""
+    bounds, kinds = region(lat, lon, half_width, half_height), road_kinds(min(half_width, half_height))
+    path = find_cached_map(bounds, kinds)
+    if path:
+        return path
+    while not DOWNLOADING.acquire(timeout=0.5):         # the servers are shared: one request at a time
+        report("Waiting for another download")
+    try:
+        path = find_cached_map(bounds, kinds)
+        if path:
+            return path
+        # A quarter extra on each axis, so nudging the centre needs no new download.
+        bounds = region(lat, lon, half_width * 1.25, half_height * 1.25)
+        elements = query_overpass(build_query(bounds, kinds), report)
+        path = CACHE_DIR / f"map_{'_'.join(f'{edge:.5f}' for edge in bounds)}_{len(kinds)}.json"
+        write_json(path, elements)
+        return path
+    finally:
+        DOWNLOADING.release()
+
+
+# --- Geometry ----------------------------------------------------------------
+
+@dataclass
+class CityMap:
+    """Everything drawn on a poster, in metres from its centre."""
+    half_width: float
+    half_height: float
+    roads: list       # one list of coordinate arrays per entry in ROADS
+    streams: list
+    water: object
+    parks: object
+
+
+def polygons(geometry):
+    """The polygon parts of any geometry."""
+    return [part for part in shapely.get_parts(geometry).tolist()
+            if part.geom_type == "Polygon" and not part.is_empty] if geometry.geom_type != "GeometryCollection" \
+        else [p for part in geometry.geoms for p in polygons(part)]
+
+
+def sea_from_coastline(lines, frame):
+    """Turn coastlines into sea. OSM draws them with land on the left, water on the right."""
+    lines = [line for line in lines if line.intersects(frame)]
+    if not lines:
+        return Polygon()
+    faces = list(polygonize(unary_union([line.intersection(frame) for line in lines] + [frame.boundary])))
+    tree = shapely.STRtree(faces)
+    votes = np.zeros(len(faces))
+    for line in lines:
+        xy = shapely.get_coordinates(line)
+        step = np.diff(xy, axis=0)
+        length = np.hypot(*step.T)
+        keep = length > 0
+        middle, step, length = (xy[:-1] + step / 2)[keep], step[keep], length[keep]
+        right = np.column_stack([step[:, 1], -step[:, 0]]) / length[:, None] * 0.5
+        for side, sign in ((right, 1), (-right, -1)):
+            points, hits = tree.query(shapely.points(middle + side), predicate="within")
+            np.add.at(votes, hits, sign * length[points])
+    return unary_union([face for face, vote in zip(faces, votes) if vote > 0])
+
+
+def build_map(elements, lat, lon, half_width, half_height):
+    """Project raw OSM elements to metres and sort them into layers."""
+    scale = np.array([math.cos(math.radians(lat)), 1]) * math.radians(1) * EARTH_RADIUS
+    frame = box(-half_width, -half_height, half_width, half_height)
+
+    def project(geometry):
+        points = [(p["lon"], p["lat"]) for p in geometry or () if p]
+        return (np.array(points) - (lon, lat)) * scale if len(points) > 1 else None
+
+    def area(element):
+        if element["type"] == "way":
+            xy = project(element.get("geometry"))
+            closed = xy is not None and len(xy) > 3 and np.array_equal(xy[0], xy[-1])
+            return shapely.make_valid(Polygon(xy)) if closed else None
+        rings = {"outer": [], "inner": []}
+        for member in element.get("members", ()):
+            xy = project(member.get("geometry"))
+            if xy is not None:
+                rings["inner" if member.get("role") == "inner" else "outer"].append(LineString(xy))
+        outer, inner = (unary_union(list(polygonize(unary_union(r)))) if r else Polygon() for r in rings.values())
+        return outer.difference(inner)
+
+    roads, streams, coast = [[] for _ in ROADS], [], []
+    water, parks = [], []
+    for element in elements:
+        tags = element.get("tags", {})
+        if "highway" in tags:
+            xy = project(element.get("geometry"))
+            if xy is not None and tags["highway"] in ROAD_CLASS:
+                roads[ROAD_CLASS[tags["highway"]]].append(xy)
+        elif tags.get("natural") == "coastline":
+            xy = project(element.get("geometry"))
+            if xy is not None:
+                coast.append(LineString(xy))
+        elif tags.get("waterway") in ("river", "canal"):
+            xy = project(element.get("geometry"))
+            if xy is not None:
+                streams.append(xy)
+        else:
+            shape = area(element)
+            if shape is not None and not shape.is_empty:
+                is_water = tags.get("natural") == "water" or tags.get("waterway") == "riverbank"
+                (water if is_water else parks).append(shape)
+
+    speck = (min(half_width, half_height) / 250) ** 2     # too small to read as a shape
+
+    def layer(shapes):
+        clipped = shapely.intersection(np.array(shapes, dtype=object), frame) if shapes else []
+        return unary_union([p for shape in clipped for p in polygons(shape) if p.area > speck])
+
+    return CityMap(half_width, half_height, roads, streams,
+                   layer(water + [sea_from_coastline(coast, frame)]), layer(parks))
+
+
+@lru_cache(maxsize=4)
+def load_map(path, lat, lon, half_width, half_height):
+    kinds = {None, *road_kinds(min(half_width, half_height))}
+    elements = [element for element in json.loads(path.read_text(encoding="utf-8"))
+                if element.get("tags", {}).get("highway") in kinds]
+    city = build_map(elements, lat, lon, half_width, half_height)
+    if not any(city.roads) and city.water.is_empty:
+        raise PosterError("There's nothing mapped here. Try a larger distance.")
+    return city
+
+
+# --- Themes ------------------------------------------------------------------
 
 def get_available_themes():
-    """
-    Scans the themes directory and returns a list of available theme names.
-    """
-    if not os.path.exists(THEMES_DIR):
-        os.makedirs(THEMES_DIR)
-        return []
-    
-    themes = []
-    for file in sorted(os.listdir(THEMES_DIR)):
-        if file.endswith('.json'):
-            theme_name = file[:-5]  # Remove .json extension
-            themes.append(theme_name)
-    return themes
+    return sorted(path.stem for path in THEMES_DIR.glob("*.json"))
 
-def load_theme(theme_name="feature_based"):
-    """
-    Load theme from JSON file in themes directory.
-    """
-    theme_file = os.path.join(THEMES_DIR, f"{theme_name}.json")
-    
-    if not os.path.exists(theme_file):
-        print(f"⚠ Theme file '{theme_file}' not found. Using default feature_based theme.")
-        # Fallback to embedded default theme
-        return {
-            "name": "Feature-Based Shading",
-            "bg": "#FFFFFF",
-            "text": "#000000",
-            "gradient_color": "#FFFFFF",
-            "water": "#C0C0C0",
-            "parks": "#F0F0F0",
-            "road_motorway": "#0A0A0A",
-            "road_primary": "#1A1A1A",
-            "road_secondary": "#2A2A2A",
-            "road_tertiary": "#3A3A3A",
-            "road_residential": "#4A4A4A",
-            "road_default": "#3A3A3A"
-        }
-    
-    with open(theme_file, 'r') as f:
-        theme = json.load(f)
-        print(f"✓ Loaded theme: {theme.get('name', theme_name)}")
-        if 'description' in theme:
-            print(f"  {theme['description']}")
-        return theme
 
-# Load theme (can be changed via command line or input)
-THEME = None  # Will be loaded later
+def load_theme(name):
+    if name not in get_available_themes():
+        raise PosterError(f"No theme called “{name}”. Available: {', '.join(get_available_themes())}")
+    return json.loads((THEMES_DIR / f"{name}.json").read_text(encoding="utf-8"))
 
-def create_gradient_fade(ax, color, location='bottom', zorder=10):
-    """
-    Creates a fade effect at the top or bottom of the map.
-    """
-    vals = np.linspace(0, 1, 256).reshape(-1, 1)
-    gradient = np.hstack((vals, vals))
-    
-    rgb = mcolors.to_rgb(color)
-    my_colors = np.zeros((256, 4))
-    my_colors[:, 0] = rgb[0]
-    my_colors[:, 1] = rgb[1]
-    my_colors[:, 2] = rgb[2]
-    
-    if location == 'bottom':
-        my_colors[:, 3] = np.linspace(1, 0, 256)
-        extent_y_start = 0
-        extent_y_end = 0.25
-    else:
-        my_colors[:, 3] = np.linspace(0, 1, 256)
-        extent_y_start = 0.75
-        extent_y_end = 1.0
 
-    custom_cmap = mcolors.ListedColormap(my_colors)
-    
-    xlim = ax.get_xlim()
-    ylim = ax.get_ylim()
-    y_range = ylim[1] - ylim[0]
-    
-    y_bottom = ylim[0] + y_range * extent_y_start
-    y_top = ylim[0] + y_range * extent_y_end
-    
-    ax.imshow(gradient, extent=[xlim[0], xlim[1], y_bottom, y_top], 
-              aspect='auto', cmap=custom_cmap, zorder=zorder, origin='lower')
+# --- Drawing -----------------------------------------------------------------
 
-def get_edge_colors_by_type(G):
-    """
-    Assigns colors to edges based on road type hierarchy.
-    Returns a list of colors corresponding to each edge in the graph.
-    """
-    edge_colors = []
-    
-    for u, v, data in G.edges(data=True):
-        # Get the highway type (can be a list or string)
-        highway = data.get('highway', 'unclassified')
-        
-        # Handle list of highway types (take the first one)
-        if isinstance(highway, list):
-            highway = highway[0] if highway else 'unclassified'
-        
-        # Assign color based on road type
-        if highway in ['motorway', 'motorway_link']:
-            color = THEME['road_motorway']
-        elif highway in ['trunk', 'trunk_link', 'primary', 'primary_link']:
-            color = THEME['road_primary']
-        elif highway in ['secondary', 'secondary_link']:
-            color = THEME['road_secondary']
-        elif highway in ['tertiary', 'tertiary_link']:
-            color = THEME['road_tertiary']
-        elif highway in ['residential', 'living_street', 'unclassified']:
-            color = THEME['road_residential']
-        else:
-            color = THEME['road_default']
-        
-        edge_colors.append(color)
-    
-    return edge_colors
+def format_coordinates(lat, lon):
+    return f"{abs(lat):.4f}° {'N' if lat >= 0 else 'S'}   {abs(lon):.4f}° {'E' if lon >= 0 else 'W'}"
 
-def get_edge_widths_by_type(G):
-    """
-    Assigns line widths to edges based on road type.
-    Major roads get thicker lines.
-    """
-    edge_widths = []
-    
-    for u, v, data in G.edges(data=True):
-        highway = data.get('highway', 'unclassified')
-        
-        if isinstance(highway, list):
-            highway = highway[0] if highway else 'unclassified'
-        
-        # Assign width based on road importance
-        if highway in ['motorway', 'motorway_link']:
-            width = 1.2
-        elif highway in ['trunk', 'trunk_link', 'primary', 'primary_link']:
-            width = 1.0
-        elif highway in ['secondary', 'secondary_link']:
-            width = 0.8
-        elif highway in ['tertiary', 'tertiary_link']:
-            width = 0.6
-        else:
-            width = 0.4
-        
-        edge_widths.append(width)
-    
-    return edge_widths
 
-def get_coordinates(city, country):
-    """
-    Fetches coordinates for a given city and country using geopy.
-    Includes rate limiting to be respectful to the geocoding service.
-    """
-    print("Looking up coordinates...")
-    geolocator = Nominatim(user_agent="city_map_poster")
-    
-    # Add a small delay to respect Nominatim's usage policy
-    time.sleep(1)
-    
-    location = geolocator.geocode(f"{city}, {country}")
-    
-    if location:
-        print(f"✓ Found: {location.address}")
-        print(f"✓ Coordinates: {location.latitude}, {location.longitude}")
-        return (location.latitude, location.longitude)
-    else:
-        raise ValueError(f"Could not find coordinates for {city}, {country}")
-
-def create_poster(city, country, point, dist, output_file):
-    print(f"\nGenerating map for {city}, {country}...")
-    
-    # Progress bar for data fetching
-    with tqdm(total=3, desc="Fetching map data", unit="step", bar_format='{l_bar}{bar}| {n_fmt}/{total_fmt}') as pbar:
-        # 1. Fetch Street Network
-        pbar.set_description("Downloading street network")
-        G = ox.graph_from_point(point, dist=dist, dist_type='bbox', network_type='all')
-        pbar.update(1)
-        time.sleep(0.5)  # Rate limit between requests
-        
-        # 2. Fetch Water Features
-        pbar.set_description("Downloading water features")
+def pick_font(text, weight):
+    """Roboto, or an installed font when Roboto lacks the characters (e.g. 東京)."""
+    path = str(FONTS_DIR / f"Roboto-{weight}.ttf")
+    needed = {ord(c) for c in text if not c.isspace()}
+    if needed <= get_font(path).get_charmap().keys():
+        return path
+    for family in ("Noto Sans CJK JP", "Noto Sans JP", "Yu Gothic", "Hiragino Sans", "Microsoft YaHei",
+                   "PingFang SC", "Malgun Gothic", "Segoe UI", "Arial Unicode MS", "DejaVu Sans"):
         try:
-            water = ox.features_from_point(point, tags={'natural': 'water', 'waterway': 'riverbank'}, dist=dist)
-        except:
-            water = None
-        pbar.update(1)
-        time.sleep(0.3)
-        
-        # 3. Fetch Parks
-        pbar.set_description("Downloading parks/green spaces")
-        try:
-            parks = ox.features_from_point(point, tags={'leisure': 'park', 'landuse': 'grass'}, dist=dist)
-        except:
-            parks = None
-        pbar.update(1)
-    
-    print("✓ All data downloaded successfully!")
-    
-    # 2. Setup Plot
-    print("Rendering map...")
-    fig, ax = plt.subplots(figsize=(12, 16), facecolor=THEME['bg'])
-    ax.set_facecolor(THEME['bg'])
-    ax.set_position([0, 0, 1, 1])
-    
-    # 3. Plot Layers
-    # Layer 1: Polygons
-    if water is not None and not water.empty:
-        water.plot(ax=ax, facecolor=THEME['water'], edgecolor='none', zorder=1)
-    if parks is not None and not parks.empty:
-        parks.plot(ax=ax, facecolor=THEME['parks'], edgecolor='none', zorder=2)
-    
-    # Layer 2: Roads with hierarchy coloring
-    print("Applying road hierarchy colors...")
-    edge_colors = get_edge_colors_by_type(G)
-    edge_widths = get_edge_widths_by_type(G)
-    
-    ox.plot_graph(
-        G, ax=ax, bgcolor=THEME['bg'],
-        node_size=0,
-        edge_color=edge_colors,
-        edge_linewidth=edge_widths,
-        show=False, close=False
-    )
-    
-    # Layer 3: Gradients (Top and Bottom)
-    create_gradient_fade(ax, THEME['gradient_color'], location='bottom', zorder=10)
-    create_gradient_fade(ax, THEME['gradient_color'], location='top', zorder=10)
-    
-    # 4. Typography using Roboto font
-    if FONTS:
-        font_main = FontProperties(fname=FONTS['bold'], size=60)
-        font_top = FontProperties(fname=FONTS['bold'], size=40)
-        font_sub = FontProperties(fname=FONTS['light'], size=22)
-        font_coords = FontProperties(fname=FONTS['regular'], size=14)
-    else:
-        # Fallback to system fonts
-        font_main = FontProperties(family='monospace', weight='bold', size=60)
-        font_top = FontProperties(family='monospace', weight='bold', size=40)
-        font_sub = FontProperties(family='monospace', weight='normal', size=22)
-        font_coords = FontProperties(family='monospace', size=14)
-    
-    spaced_city = "  ".join(list(city.upper()))
+            path = findfont(FontProperties(family=family), fallback_to_default=False)
+        except ValueError:
+            continue
+        if needed <= get_font(path).get_charmap().keys():
+            return path
+    raise PosterError(f"No installed font can draw “{text}”. Try --title with another spelling.")
 
-    # --- BOTTOM TEXT ---
-    ax.text(0.5, 0.14, spaced_city, transform=ax.transAxes,
-            color=THEME['text'], ha='center', fontproperties=font_main, zorder=11)
-    
-    ax.text(0.5, 0.10, country.upper(), transform=ax.transAxes,
-            color=THEME['text'], ha='center', fontproperties=font_sub, zorder=11)
-    
-    lat, lon = point
-    coords = f"{lat:.4f}° N / {lon:.4f}° E" if lat >= 0 else f"{abs(lat):.4f}° S / {lon:.4f}° E"
-    if lon < 0:
-        coords = coords.replace("E", "W")
-    
-    ax.text(0.5, 0.07, coords, transform=ax.transAxes,
-            color=THEME['text'], alpha=0.7, ha='center', fontproperties=font_coords, zorder=11)
-    
-    ax.plot([0.4, 0.6], [0.125, 0.125], transform=ax.transAxes, 
-            color=THEME['text'], linewidth=1, zorder=11)
 
-    # --- ATTRIBUTION (bottom right) ---
-    if FONTS:
-        font_attr = FontProperties(fname=FONTS['light'], size=8)
-    else:
-        font_attr = FontProperties(family='monospace', size=8)
-    
-    ax.text(0.98, 0.02, "© OpenStreetMap contributors", transform=ax.transAxes,
-            color=THEME['text'], alpha=0.5, ha='right', va='bottom', 
-            fontproperties=font_attr, zorder=11)
+def draw_text(fig, text, x, y, size, color, weight="Regular", tracking=0.0, align="left", max_width=None, alpha=1):
+    """Set a line of letterspaced type as outlines. Units are inches; size is the em."""
+    font = FontProperties(fname=pick_font(text, weight))
+    face = get_font(font.get_file())
+    face.set_size(100, 72)
+    outlines, cursor = [], 0.0
+    for char in text:
+        if not char.isspace():
+            outlines.append(TextPath((cursor, 0), char, size=100, prop=font, usetex=False))
+        cursor += face.load_char(ord(char)).linearHoriAdvance / 65536 + tracking * 100
+    outline = MplPath.make_compound_path(*outlines)
+    left, right = outline.vertices[outline.codes != MplPath.CLOSEPOLY][:, 0].min(), \
+        outline.vertices[outline.codes != MplPath.CLOSEPOLY][:, 0].max()
+    scale = size / 100
+    if max_width:
+        scale = min(scale, max_width / (right - left))
+    anchor = left if align == "left" else right
+    place = Affine2D().translate(-anchor, 0).scale(scale).translate(x, y) + fig.dpi_scale_trans
+    fig.add_artist(PathPatch(outline, transform=place, facecolor=color, edgecolor="none", alpha=alpha))
 
-    # 5. Save
-    print(f"Saving to {output_file}...")
-    plt.savefig(output_file, dpi=300, facecolor=THEME['bg'])
-    plt.close()
-    print(f"✓ Done! Poster saved as {output_file}")
 
-def print_examples():
-    """Print usage examples."""
-    print("""
-City Map Poster Generator
-=========================
+def layout(size):
+    """Page geometry in inches: margin, map width, map height, map bottom."""
+    width, height = size
+    margin = 0.07 * width
+    caption = 0.155 * width
+    return margin, width - 2 * margin, height - 2 * margin - caption, margin + caption
 
-Usage:
-  python create_map_poster.py --city <city> --country <country> [options]
 
-Examples:
-  # Iconic grid patterns
-  python create_map_poster.py -c "New York" -C "USA" -t noir -d 12000           # Manhattan grid
-  python create_map_poster.py -c "Barcelona" -C "Spain" -t warm_beige -d 8000   # Eixample district grid
-  
-  # Waterfront & canals
-  python create_map_poster.py -c "Venice" -C "Italy" -t blueprint -d 4000       # Canal network
-  python create_map_poster.py -c "Amsterdam" -C "Netherlands" -t ocean -d 6000  # Concentric canals
-  python create_map_poster.py -c "Dubai" -C "UAE" -t midnight_blue -d 15000     # Palm & coastline
-  
-  # Radial patterns
-  python create_map_poster.py -c "Paris" -C "France" -t pastel_dream -d 10000   # Haussmann boulevards
-  python create_map_poster.py -c "Moscow" -C "Russia" -t noir -d 12000          # Ring roads
-  
-  # Organic old cities
-  python create_map_poster.py -c "Tokyo" -C "Japan" -t japanese_ink -d 15000    # Dense organic streets
-  python create_map_poster.py -c "Marrakech" -C "Morocco" -t terracotta -d 5000 # Medina maze
-  python create_map_poster.py -c "Rome" -C "Italy" -t warm_beige -d 8000        # Ancient street layout
-  
-  # Coastal cities
-  python create_map_poster.py -c "San Francisco" -C "USA" -t sunset -d 10000    # Peninsula grid
-  python create_map_poster.py -c "Sydney" -C "Australia" -t ocean -d 12000      # Harbor city
-  python create_map_poster.py -c "Mumbai" -C "India" -t contrast_zones -d 18000 # Coastal peninsula
-  
-  # River cities
-  python create_map_poster.py -c "London" -C "UK" -t noir -d 15000              # Thames curves
-  python create_map_poster.py -c "Budapest" -C "Hungary" -t copper_patina -d 8000  # Danube split
-  
-  # List themes
-  python create_map_poster.py --list-themes
+def map_extent(distance, size):
+    """Half width and height in metres; distance reaches the nearest edge."""
+    _, width, height, _ = layout(size)
+    unit = distance / min(width, height)
+    return round(width * unit, 1), round(height * unit, 1)
 
-Options:
-  --city, -c        City name (required)
-  --country, -C     Country name (required)
-  --theme, -t       Theme name (default: feature_based)
-  --distance, -d    Map radius in meters (default: 29000)
-  --list-themes     List all available themes
 
-Distance guide:
-  4000-6000m   Small/dense cities (Venice, Amsterdam old center)
-  8000-12000m  Medium cities, focused downtown (Paris, Barcelona)
-  15000-20000m Large metros, full city view (Tokyo, Mumbai)
+def draw_poster(city, theme, title, subtitle, lat, lon, size=SIZES["12x16"]):
+    width, height = size
+    margin, map_w, map_h, map_y = layout(size)
+    u = width / 12                                        # everything scales from a 12 inch page
+    fig = Figure(figsize=size, facecolor=theme["bg"])
+    ax = fig.add_axes([margin / width, map_y / height, map_w / width, map_h / height])
+    ax.set(xlim=(-city.half_width, city.half_width), ylim=(-city.half_height, city.half_height))
+    ax.axis("off")
 
-Available themes can be found in the 'themes/' directory.
-Generated posters are saved to 'posters/' directory.
-""")
+    def fill(shape, color, zorder):
+        rings = [ring.coords for p in polygons(shape) for ring in (p.exterior, *p.interiors)]
+        if rings:
+            path = MplPath.make_compound_path(*[MplPath(np.asarray(r), closed=True) for r in rings])
+            ax.add_patch(PathPatch(path, facecolor=color, edgecolor="none", zorder=zorder))
 
-def list_themes():
-    """List all available themes with descriptions."""
-    available_themes = get_available_themes()
-    if not available_themes:
-        print("No themes found in 'themes/' directory.")
+    def stroke(lines, color, line_width, zorder):
+        if lines:
+            ax.add_collection(LineCollection(lines, colors=color, linewidths=line_width, zorder=zorder,
+                                             capstyle="round", joinstyle="round"), autolim=False)
+
+    # Streets thin out as the view widens, so dense cities keep their hierarchy.
+    weight = u * float(np.clip((6000 / min(city.half_width, city.half_height)) ** 0.6, 0.45, 1.8))
+    fill(city.parks, theme["parks"], 1)
+    stroke(city.streams, theme["water"], 1.6 * weight, 2)
+    fill(city.water, theme["water"], 2)
+    for i, (color, line_width, _) in enumerate(ROADS):
+        stroke(city.roads[i], theme[color], line_width * weight, 3 + i)
+
+    ink, edge = theme["text"], width - margin
+    title_y = margin + 0.42 * u
+    draw_text(fig, title.upper(), margin, title_y, 0.74 * u, ink, "Regular", 0.14, max_width=map_w * 0.68)
+    if subtitle:
+        draw_text(fig, subtitle.upper(), margin, margin, 0.17 * u, ink, "Regular", 0.22, max_width=map_w * 0.6, alpha=.75)
+    draw_text(fig, format_coordinates(lat, lon), edge, title_y, 0.17 * u, ink, "Regular", 0.08, "right", alpha=.75)
+    draw_text(fig, "© OpenStreetMap contributors", edge, margin, 0.095 * u, ink, "Regular", 0.04, "right", alpha=.5)
+    return fig
+
+
+def load_area(lat, lon, distance=DEFAULT_DISTANCE, size="12x16", report=silent):
+    """The map for a page centred here. Repeat calls are cached."""
+    if size not in SIZES:
+        raise PosterError(f"Size must be one of {', '.join(SIZES)}.")
+    if not MIN_DISTANCE <= distance <= MAX_DISTANCE:
+        raise PosterError(f"Distance must be between {MIN_DISTANCE} and {MAX_DISTANCE} metres.")
+    extent = map_extent(distance, SIZES[size])
+    path = fetch_map(lat, lon, *extent, report)
+    report("Drawing")
+    return load_map(path, lat, lon, *extent)
+
+
+def make_poster(query, theme=DEFAULT_THEME, distance=DEFAULT_DISTANCE, size="12x16",
+                title=None, subtitle=None, center=None, report=silent):
+    """Go from a place name to a finished figure."""
+    colors = load_theme(theme)
+    place = find_place(query)
+    lat, lon = center or (place["lat"], place["lon"])
+    city = load_area(lat, lon, distance, size, report)
+    return draw_poster(city, colors, title or query.split(",")[0].strip(),
+                       place["country"] if subtitle is None else subtitle, lat, lon, SIZES[size])
+
+
+def parse_center(text):
+    """Read "lat,lon" in decimal degrees."""
+    try:
+        lat, lon = (float(part) for part in text.split(","))
+    except ValueError:
+        lat = lon = math.nan
+    if not (abs(lat) <= 85 and abs(lon) <= 180):
+        raise PosterError("The centre should look like 45.4340,12.3388.")
+    return lat, lon
+
+
+def output_path(name, theme, extension):
+    slug = re.sub(r"[^\w]+", "_", name.lower()).strip("_") or "poster"
+    return POSTERS_DIR / f"{slug}_{theme}_{datetime.now():%Y%m%d_%H%M%S}.{extension}"
+
+
+# --- Command line ------------------------------------------------------------
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(description="Minimal map posters of any place.")
+    parser.add_argument("place", nargs="?", help='e.g. "Venice, Italy"')
+    parser.add_argument("-c", "--city", help=argparse.SUPPRESS)       # original spelling, still accepted
+    parser.add_argument("-C", "--country", help=argparse.SUPPRESS)
+    parser.add_argument("-t", "--theme", default=DEFAULT_THEME, help=f"colour theme (default: {DEFAULT_THEME})")
+    parser.add_argument("-d", "--distance", type=int, default=DEFAULT_DISTANCE,
+                        help=f"metres from the centre to the nearest edge (default: {DEFAULT_DISTANCE})")
+    parser.add_argument("--center", metavar="LAT,LON", help="centre the map here (use --center=-33.86,151.21 for the south)")
+    parser.add_argument("-s", "--size", choices=SIZES, default="12x16", help="page size (default: 12x16 inches)")
+    parser.add_argument("-f", "--format", choices=FORMATS, default="png")
+    parser.add_argument("--title", help="replace the place name")
+    parser.add_argument("--subtitle", help="replace the country")
+    parser.add_argument("-o", "--output", type=Path, help="where to save (default: posters/)")
+    parser.add_argument("--list-themes", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.place and args.city:
+        args.place = ", ".join(filter(None, (args.city, args.country)))
+        args.title = args.title or args.city
+        args.subtitle = args.country if args.subtitle is None else args.subtitle
+    if not args.place and not args.list_themes:
+        parser.error('name a place, e.g. "Venice, Italy"')
+    if args.output and args.output.suffix:
+        args.format = args.output.suffix[1:].lower()
+        if args.format not in FORMATS:
+            parser.error(f"can save {', '.join(FORMATS)}, not {args.output.suffix}")
+    return args
+
+
+def printer():
+    """A report() that prints each new step once, leaving out the countdowns."""
+    last = None
+
+    def report(text):
+        nonlocal last
+        step = text.split(".")[0]
+        if step != last:
+            last = step
+            print(f"  {step}…", flush=True)
+    return report
+
+
+def main():
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    args = parse_args()
+    if args.list_themes:
+        for name in get_available_themes():
+            print(f"{name:18}{load_theme(name).get('description', '')}")
         return
-    
-    print("\nAvailable Themes:")
-    print("-" * 60)
-    for theme_name in available_themes:
-        theme_path = os.path.join(THEMES_DIR, f"{theme_name}.json")
-        try:
-            with open(theme_path, 'r') as f:
-                theme_data = json.load(f)
-                display_name = theme_data.get('name', theme_name)
-                description = theme_data.get('description', '')
-        except:
-            display_name = theme_name
-            description = ''
-        print(f"  {theme_name}")
-        print(f"    {display_name}")
-        if description:
-            print(f"    {description}")
-        print()
+    print(f"Drawing {args.place}…", flush=True)
+    try:
+        fig = make_poster(args.place, args.theme, args.distance, args.size, args.title, args.subtitle,
+                          parse_center(args.center) if args.center else None, printer())
+        path = args.output or output_path(args.title or args.place.split(",")[0], args.theme, args.format)
+        if not path.suffix:
+            path = path.with_suffix("." + args.format)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(path, dpi=300)
+    except PosterError as error:
+        sys.exit(str(error))
+    print(f"Saved {path}")
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(
-        description="Generate beautiful map posters for any city",
-        formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="""
-Examples:
-  python create_map_poster.py --city "New York" --country "USA"
-  python create_map_poster.py --city Tokyo --country Japan --theme midnight_blue
-  python create_map_poster.py --city Paris --country France --theme noir --distance 15000
-  python create_map_poster.py --list-themes
-        """
-    )
-    
-    parser.add_argument('--city', '-c', type=str, help='City name')
-    parser.add_argument('--country', '-C', type=str, help='Country name')
-    parser.add_argument('--theme', '-t', type=str, default='feature_based', help='Theme name (default: feature_based)')
-    parser.add_argument('--distance', '-d', type=int, default=29000, help='Map radius in meters (default: 29000)')
-    parser.add_argument('--list-themes', action='store_true', help='List all available themes')
-    
-    args = parser.parse_args()
-    
-    # If no arguments provided, show examples
-    if len(os.sys.argv) == 1:
-        print_examples()
-        os.sys.exit(0)
-    
-    # List themes if requested
-    if args.list_themes:
-        list_themes()
-        os.sys.exit(0)
-    
-    # Validate required arguments
-    if not args.city or not args.country:
-        print("Error: --city and --country are required.\n")
-        print_examples()
-        os.sys.exit(1)
-    
-    # Validate theme exists
-    available_themes = get_available_themes()
-    if args.theme not in available_themes:
-        print(f"Error: Theme '{args.theme}' not found.")
-        print(f"Available themes: {', '.join(available_themes)}")
-        os.sys.exit(1)
-    
-    print("=" * 50)
-    print("City Map Poster Generator")
-    print("=" * 50)
-    
-    # Load theme
-    THEME = load_theme(args.theme)
-    
-    # Get coordinates and generate poster
-    try:
-        coords = get_coordinates(args.city, args.country)
-        output_file = generate_output_filename(args.city, args.theme)
-        create_poster(args.city, args.country, coords, args.distance, output_file)
-        
-        print("\n" + "=" * 50)
-        print("✓ Poster generation complete!")
-        print("=" * 50)
-        
-    except Exception as e:
-        print(f"\n✗ Error: {e}")
-        import traceback
-        traceback.print_exc()
-        os.sys.exit(1)
+    main()

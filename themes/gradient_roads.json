@@ -1,15 +1,13 @@
 {
   "name": "Gradient Roads",
-  "description": "Smooth gradient from dark center to light edges with subtle features",
+  "description": "Roads step evenly from pale streets to black highways",
   "bg": "#FFFFFF",
   "text": "#000000",
-  "gradient_color": "#FFFFFF",
-  "water": "#D5D5D5",
-  "parks": "#EFEFEF",
+  "water": "#E2E2E2",
+  "parks": "#F3F3F3",
   "road_motorway": "#050505",
-  "road_primary": "#151515",
-  "road_secondary": "#2A2A2A",
-  "road_tertiary": "#404040",
-  "road_residential": "#555555",
-  "road_default": "#404040"
+  "road_primary": "#3C3C3C",
+  "road_secondary": "#6E6E6E",
+  "road_tertiary": "#9A9A9A",
+  "road_residential": "#C4C4C4"
 }
